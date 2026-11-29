@@ -525,6 +525,32 @@ fn smiley_sans_pipeline_has_no_combining_marks_to_inject() {
     );
     println!("SmileySans：cmap 不含组合标记，跳过 #224 兜底断言");
 
+    // #235：夹具同时含 ID 16 与 ID 1（`Smiley Sans` / `Smiley Sans Oblique`）。
+    // `font-family` 取排版家族名 ID 16，`local()` 仍按安装名 ID 1 匹配。
+    let (_, css_bytes) = run
+        .files
+        .iter()
+        .find(|(name, _)| name == "result.css")
+        .expect("默认配置必须输出 result.css");
+    let css =
+        String::from_utf8(css_bytes.clone()).expect("result.css 必须是 UTF-8");
+    assert!(
+        css.contains("font-family:\"Smiley Sans\""),
+        "font-family 应取 TypographicFamilyName(ID 16)，实际:\n{css}"
+    );
+    assert!(
+        !css.contains("font-family:\"Smiley Sans Oblique\""),
+        "font-family 不应退回 FontFamilyName(ID 1)，实际:\n{css}"
+    );
+    assert!(
+        css.contains("local(\"Smiley Sans Oblique\")"),
+        "local() 应保留 FontFamilyName(ID 1) 安装名，实际:\n{css}"
+    );
+    assert_eq!(
+        report.css.as_ref().expect("reporter 必须带 css 信息").family,
+        "Smiley Sans"
+    );
+
     let face_count = faces.len();
     println!(
         "SmileySans：请求 {} 字 → {} 个分包，明细字符数 {:?}",

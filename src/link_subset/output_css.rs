@@ -18,12 +18,40 @@ pub struct CssOutput {
     pub report: output_report::Css,
 }
 
+/// 读取 name 表里的名称，去掉首尾空白后非空才视为有效。
+///
+/// 个别字体把 name 记录写成空串或纯空白，此时应继续回退到下一条名称。
+fn non_empty_name(name_table: &NameTableSets, key: &str) -> Option<String> {
+    name_table
+        .get_name_first(key)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// CSS 的 `font-family`：显式配置 > `TypographicFamilyName`(ID 16)
+/// > `FontFamilyName`(ID 1) > `DEFAULT_FONT_FAMILY`。
+///
+/// ID 16 是不带字重的排版家族名，现代多字重字体（如 Sarasa Gothic SC
+/// Light）的各个字重共享同一个 ID 16，优先使用它才能让同家族的不同字重
+/// 分包共用一套 `font-family`。
 fn extract_font_family(css: &CssConfig, name_table: &NameTableSets) -> String {
-    css.font_family.clone().unwrap_or_else(|| {
-        name_table
-            .get_name_first("FontFamilyName")
-            .unwrap_or_else(|| DEFAULT_FONT_FAMILY.to_string())
-    })
+    css.font_family
+        .clone()
+        .or_else(|| non_empty_name(name_table, "TypographicFamilyName"))
+        .or_else(|| non_empty_name(name_table, "FontFamilyName"))
+        .unwrap_or_else(|| DEFAULT_FONT_FAMILY.to_string())
+}
+
+/// `local()` 使用的已安装字体名，故意不跟随 `font-family` 改用 ID 16。
+///
+/// `local()` 匹配的是字体在系统里注册的安装名：传统多字重字体只把字重
+/// 写进 `FontFamilyName`（如 `Sarasa Gothic SC Light`），若改用 ID 16
+/// （`Sarasa Gothic SC`）匹配，浏览器可能命中同家族的错误字重。
+fn extract_local_family(css: &CssConfig, name_table: &NameTableSets) -> String {
+    css.font_family
+        .clone()
+        .or_else(|| non_empty_name(name_table, "FontFamilyName"))
+        .unwrap_or_else(|| DEFAULT_FONT_FAMILY.to_string())
 }
 
 fn extract_font_style(css: &CssConfig, name_table: &NameTableSets) -> String {
@@ -40,9 +68,9 @@ fn extract_font_style(css: &CssConfig, name_table: &NameTableSets) -> String {
     })
 }
 
-fn generate_local_sources(css: &CssConfig, font_family: &str) -> Vec<SrcItem> {
+fn generate_local_sources(css: &CssConfig, local_family: &str) -> Vec<SrcItem> {
     let locals = if css.local_family.is_empty() {
-        vec![font_family.to_string()]
+        vec![local_family.to_string()]
     } else {
         css.local_family.clone()
     };
@@ -92,11 +120,12 @@ pub fn output_css(
     items: &[RunSubsetResult],
 ) -> CssOutput {
     let font_family = extract_font_family(css, name_table);
+    let local_family = extract_local_family(css, name_table);
     let font_style = extract_font_style(css, name_table);
     let font_weight = extract_font_weight(css, fvar, name_table);
     let display = css.font_display.clone();
 
-    let locals = generate_local_sources(css, &font_family);
+    let locals = generate_local_sources(css, &local_family);
     let polyfills = generate_polyfill_sources(css);
 
     let mut nodes = Vec::with_capacity(items.len());
@@ -167,6 +196,45 @@ mod tests {
         )
     }
 
+    /// 构造只含 Windows/en 记录的 name 表，键名与 `name_id_to_string` 一致
+    /// （`"TypographicFamilyName"` / `"FontFamilyName"`）。
+    fn name_tables(entries: &[(&str, &str)]) -> NameTableSets {
+        NameTableSets {
+            table: entries
+                .iter()
+                .map(|(name, value)| output_report::NameTable {
+                    language: "en".to_string(),
+                    platform: "Windows".to_string(),
+                    name: name.to_string(),
+                    value: value.to_string(),
+                })
+                .collect(),
+        }
+    }
+
+    /// 渲染单个分包并返回完整结果（含 report），供家族名相关断言使用。
+    fn render_full(css: &CssConfig, name_table: &NameTableSets) -> CssOutput {
+        output_css(
+            css,
+            env!("CARGO_PKG_VERSION"),
+            name_table,
+            None,
+            &[RunSubsetResult {
+                unicodes: vec![0x4E00],
+                file_name: "test_subset.woff2".to_string(),
+            }],
+        )
+    }
+
+    /// 关闭注释的默认配置：避免 header 里的 name 表内容干扰字符串断言。
+    fn quiet_css() -> CssConfig {
+        CssConfig {
+            comment_base: false,
+            comment_name_table: false,
+            ..Default::default()
+        }
+    }
+
     /// 关闭 header（`Utc::now()` 不可复现）后的确定性 golden 配置。
     fn golden_config(compress: bool) -> CssConfig {
         CssConfig {
@@ -213,6 +281,118 @@ mod tests {
         assert!(output.contains("font-style:italic"));
         assert!(output.contains("font-weight:700"));
         assert!(output.contains("font-display:block"));
+    }
+
+    /// #235 a：ID 16 与 ID 1 并存且不同 → `font-family` 用 ID 16，
+    /// report 也输出新家族名。
+    #[test]
+    fn test_font_family_prefers_typographic_family_name() {
+        let name_table = name_tables(&[
+            ("FontFamilyName", "Sarasa Gothic SC Light"),
+            ("TypographicFamilyName", "Sarasa Gothic SC"),
+        ]);
+        let output = render_full(&quiet_css(), &name_table);
+        assert!(
+            output.code.contains("font-family:\"Sarasa Gothic SC\""),
+            "font-family 应取 ID 16，实际:\n{}",
+            output.code
+        );
+        assert!(
+            !output.code.contains("font-family:\"Sarasa Gothic SC Light\"")
+        );
+        assert_eq!(output.report.family, "Sarasa Gothic SC");
+    }
+
+    /// #235 b：只有 ID 1 → 用 ID 1。
+    #[test]
+    fn test_font_family_falls_back_to_font_family_name() {
+        let name_table = name_tables(&[("FontFamilyName", "Legacy Family")]);
+        let output = render_full(&quiet_css(), &name_table);
+        assert!(output.code.contains("font-family:\"Legacy Family\""));
+        assert_eq!(output.report.family, "Legacy Family");
+    }
+
+    /// #235 c：两条记录都没有 → `default_font_family`。
+    #[test]
+    fn test_font_family_falls_back_to_default() {
+        let output = render_full(&quiet_css(), &NameTableSets::default());
+        assert!(
+            output
+                .code
+                .contains(&format!("font-family:\"{DEFAULT_FONT_FAMILY}\""))
+        );
+        assert_eq!(output.report.family, DEFAULT_FONT_FAMILY);
+    }
+
+    /// #235 d：ID 16 为空串或纯空白 → 回退 ID 1。
+    #[test]
+    fn test_font_family_ignores_blank_typographic_name() {
+        for blank in ["", "   ", "\t\n"] {
+            let name_table = name_tables(&[
+                ("FontFamilyName", "Legacy Family"),
+                ("TypographicFamilyName", blank),
+            ]);
+            let output = render_full(&quiet_css(), &name_table);
+            assert!(
+                output.code.contains("font-family:\"Legacy Family\""),
+                "ID 16 = {blank:?} 时应回退 ID 1，实际:\n{}",
+                output.code
+            );
+            assert_eq!(output.report.family, "Legacy Family");
+        }
+    }
+
+    /// #235 e：显式 `css.font_family` 覆盖 name 表。
+    #[test]
+    fn test_explicit_font_family_overrides_name_table() {
+        let name_table = name_tables(&[
+            ("FontFamilyName", "Legacy Family"),
+            ("TypographicFamilyName", "Typo Family"),
+        ]);
+        let css = CssConfig {
+            font_family: Some("Explicit Family".to_string()),
+            ..quiet_css()
+        };
+        let output = render_full(&css, &name_table);
+        assert!(output.code.contains("font-family:\"Explicit Family\""));
+        assert_eq!(output.report.family, "Explicit Family");
+        // local() 继续沿用显式名称，与旧行为一致。
+        assert!(output.code.contains("src:local(\"Explicit Family\")"));
+    }
+
+    /// #235 f：ID 16 ≠ ID 1 时，`local()` 仍按安装名 ID 1 匹配，
+    /// 否则浏览器可能命中同家族的错误字重。
+    #[test]
+    fn test_local_source_keeps_legacy_font_family_name() {
+        let name_table = name_tables(&[
+            ("FontFamilyName", "Sarasa Gothic SC Light"),
+            ("TypographicFamilyName", "Sarasa Gothic SC"),
+        ]);
+        let output = render_full(&quiet_css(), &name_table);
+        assert!(output.code.contains("font-family:\"Sarasa Gothic SC\""));
+        assert!(
+            output.code.contains("src:local(\"Sarasa Gothic SC Light\")"),
+            "local() 应继续使用 ID 1，实际:\n{}",
+            output.code
+        );
+        assert!(!output.code.contains("local(\"Sarasa Gothic SC\")"));
+    }
+
+    /// `css.local_family` 非空时优先，且 `font-family` 仍是 ID 16。
+    #[test]
+    fn test_local_family_config_still_wins() {
+        let name_table = name_tables(&[
+            ("FontFamilyName", "Legacy Family"),
+            ("TypographicFamilyName", "Typo Family"),
+        ]);
+        let css = CssConfig {
+            local_family: vec!["Installed Alias".to_string()],
+            ..quiet_css()
+        };
+        let output = render_full(&css, &name_table);
+        assert!(output.code.contains("font-family:\"Typo Family\""));
+        assert!(output.code.contains("src:local(\"Installed Alias\")"));
+        assert!(!output.code.contains("local(\"Legacy Family\")"));
     }
 
     #[test]

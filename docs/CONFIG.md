@@ -40,11 +40,11 @@
 
 | 字段                  | 默认值                | 说明                                         |
 | --------------------- | --------------------- | -------------------------------------------- |
-| `font_family`         | 未设置                | 回退顺序：name 表 `FontFamilyName` → `default_font_family` |
+| `font_family`         | 未设置                | 回退顺序：name 表 `TypographicFamilyName`(ID 16) → `FontFamilyName`(ID 1) → `default_font_family`（空串/纯空白视为缺失） |
 | `font_weight`         | 未设置                | 回退顺序：name 表 → 可变字体权重范围 → `400`  |
 | `font_style`          | 未设置                | 子族名含 `italic` 时为 `italic`，否则 `normal` |
 | `font_display`        | `swap`                |                                              |
-| `local_family`        | 空（用 `font_family`）| 本地字体来源                                 |
+| `local_family`        | 空（用 `font_family`；未显式设置时用 name 表 `FontFamilyName`）| 本地字体来源（`local()` 按已安装字体名匹配，故不跟随 ID 16） |
 | `polyfill`            | 空                    | 额外 `src` 项                                |
 | `comment_base`        | `true`                | 生成头部注释（含版本与生成时间）             |
 | `comment_name_table`  | `true`                | 注释中附 name 表                             |
@@ -95,6 +95,6 @@ reporter 内容完全一致**，只有耗时字段（`SubsetDetail.duration`）�
 
 以下回退依赖字体本身，运行时才能得出，因此不放进配置表：
 
-- name 表缺失时的字体家族名（`default_font_family`）与字重/样式推导；
+- name 表缺失时的字体家族名回退（`TypographicFamilyName` → `FontFamilyName` → `default_font_family`）与字重/样式推导；
 - 未给出 `rename_output_font` 时的 `{blake3}.woff2` 文件名；
 - 预览 SVG 未命名时的 `preview.svg`。
